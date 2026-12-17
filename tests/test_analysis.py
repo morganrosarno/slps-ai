@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 import slps_ai
+from ai_budget_guard import AIBudgetGuard, BudgetProfile, RateCard, Usage
 
 def sample():
     return {"summary": "Un passaggio richiede verifica.", "findings": [{
@@ -32,20 +33,30 @@ def configured(monkeypatch, tmp_path):
     monkeypatch.delenv("SLPS_SOURCES_PATH", raising=False)
     return path
 
+@pytest.fixture
+def photo_budget(tmp_path):
+    guard = AIBudgetGuard(
+        tmp_path / "private" / "ledger.sqlite3",
+        rates=RateCard(1_000_000, 2_000_000, 0, 0),
+        profile=BudgetProfile("mock", 44_000, 1, 1, 0),
+    )
+    return slps_ai.PhotoBudget(guard, "one-photo", "unit-test-model", Usage(20_000, 12_000))
+
+
 def mock_client(data=None, **response_args):
-    response = SimpleNamespace(status="completed", output=[], output_text=json.dumps(data or sample()), usage=SimpleNamespace(input_tokens=100, output_tokens=50))
+    response = SimpleNamespace(id="resp_example", status="completed", output=[], output_text=json.dumps(data or sample()), usage=SimpleNamespace(input_tokens=100, output_tokens=50, total_tokens=150))
     for key, value in response_args.items():
         setattr(response, key, value)
-    client = Mock()
+    client = Mock(max_retries=0)
     client.responses.create.return_value = response
     return client
 
-def test_actual_photo_and_context_transmitted_with_approved_method(configured):
+def test_actual_photo_and_context_transmitted_with_approved_method(configured, photo_budget):
     output = io.BytesIO()
     Image.new("RGB", (4, 3), "red").save(output, "PNG")
     raw = output.getvalue()
     client = mock_client()
-    result = slps_ai.analizza_immagine(raw, "image/png", "Macchina ferma.", client=client)
+    result = slps_ai.analizza_immagine(raw, "image/png", "Macchina ferma.", budget=photo_budget, client=client)
     call = client.responses.create.call_args.kwargs
     parts = call["input"][0]["content"]
     assert "Macchina ferma." in parts[0]["text"]
@@ -61,24 +72,24 @@ def test_actual_photo_and_context_transmitted_with_approved_method(configured):
     assert "non ha fonti" in result["limitations"][-1]
 
 @pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "OPENAI_MODEL"])
-def test_missing_configuration_no_provider_call(configured, monkeypatch, missing):
+def test_missing_configuration_no_provider_call(configured, photo_budget, monkeypatch, missing):
     monkeypatch.delenv(missing)
     client = mock_client()
     with pytest.raises(slps_ai.AnalysisError) as e:
-        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client)
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
     assert e.value.status == 503
     client.responses.create.assert_not_called()
 
-def test_modified_master_rejected_before_provider(configured):
+def test_modified_master_rejected_before_provider(configured, photo_budget):
     configured.write_text("Unapproved method")
     client = mock_client()
     with pytest.raises(slps_ai.AnalysisError, match="non corrisponde"):
-        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client)
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
     client.responses.create.assert_not_called()
 
-def test_missing_master_startup_and_failure_are_controlled(configured):
+def test_missing_master_startup_and_failure_are_controlled(configured, photo_budget):
     configured.unlink()
-    assert slps_ai.is_analysis_configured() is False
+    assert slps_ai.is_analysis_configured(budget=photo_budget) is False
     with pytest.raises(slps_ai.AnalysisError) as e:
         slps_ai.load_master()
     assert e.value.code == "prompt_missing"
@@ -128,32 +139,118 @@ def test_duplicate_observation_ids_rejected():
     ({"output_text": "<h1>safe</h1>"}, "invalid_response"),
     ({"output": [SimpleNamespace(content=[SimpleNamespace(type="refusal")])]}, "refused"),
 ])
-def test_incomplete_refused_or_nonjson_output(configured, kwargs, code):
+def test_incomplete_refused_or_nonjson_output(configured, photo_budget, kwargs, code):
     with pytest.raises(slps_ai.AnalysisError) as e:
-        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=mock_client(**kwargs))
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=mock_client(**kwargs))
     assert e.value.code == code
+    assert photo_budget.guard.snapshot(photo_budget.job_id).liability == 200
 
-def test_quota_error_no_retry_no_provider_details(configured, monkeypatch):
+def test_quota_error_no_retry_no_provider_details(configured, photo_budget, monkeypatch):
     class FakeQuota(Exception):
         pass
     monkeypatch.setattr(slps_ai, "RateLimitError", FakeQuota)
     client = mock_client()
     client.responses.create.side_effect = FakeQuota("secret internal account detail")
     with pytest.raises(slps_ai.AnalysisError) as e:
-        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client)
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
     assert e.value.code == "quota_exceeded" and e.value.status == 429
     assert "secret" not in str(e.value)
     assert client.responses.create.call_count == 1
 
-def test_sources_from_owner_registry_only(configured, monkeypatch, tmp_path):
+def test_sources_from_owner_registry_only(configured, photo_budget, monkeypatch, tmp_path):
     sources = [{"id": "S1", "title": "Fonte di prova", "url": "https://www.suva.ch/it-ch", "verified_at": "2026-10-23", "excerpt": "Testo esclusivamente per verifica software."}]
     path = tmp_path / "sources.json"
     path.write_text(json.dumps(sources))
     monkeypatch.setenv("SLPS_SOURCES_PATH", str(path))
     data = sample()
     data["findings"][0]["references"] = [{"source_id": "S1"}]
-    result = slps_ai.analizza_immagine(b"photo", "image/jpeg", client=mock_client(data))
+    result = slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=mock_client(data))
     assert result["findings"][0]["references"] == [{"source_id": "S1"}]
     assert "excerpt" not in result["sources"][0]
     assert result["meta"]["reference_mode"] == "owner_verified_registry"
 
+
+def test_no_budget_no_dispatch_even_with_configured_sdk(configured, monkeypatch):
+    constructor = Mock()
+    monkeypatch.setattr(slps_ai, "OpenAI", constructor)
+    assert not slps_ai.is_analysis_configured()
+    for _ in range(2):
+        with pytest.raises(slps_ai.AnalysisError) as error:
+            slps_ai.analizza_immagine(b"photo", "image/jpeg")
+        assert error.value.code == "budget_required"
+    constructor.assert_not_called()
+
+
+def test_timeout_holds_full_reservation_across_reopen(configured, photo_budget, monkeypatch):
+    client = mock_client()
+    guard = photo_budget.guard
+
+    def timeout(**payload):
+        before = guard.snapshot(photo_budget.job_id)
+        assert (before.unresolved, before.liability) == (1, 44_000)
+        raise TimeoutError()
+
+    client.responses.create.side_effect = timeout
+    constructor = Mock(return_value=client)
+    monkeypatch.setattr(slps_ai, "OpenAI", constructor)
+    with pytest.raises(slps_ai.AnalysisError) as error:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget)
+    assert error.value.code == "provider_timeout"
+    reopened = AIBudgetGuard(guard.path, rates=guard.rates, profile=guard.profile)
+    ticket = slps_ai.PhotoBudget(reopened, photo_budget.job_id, photo_budget.model, photo_budget.maximum_usage)
+    with pytest.raises(slps_ai.AnalysisError) as retry:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=ticket)
+    assert retry.value.code == "budget_subrequest_already_recorded"
+    after = reopened.snapshot(ticket.job_id)
+    assert (after.unresolved, after.liability) == (1, 44_000)
+    assert constructor.call_count == 1 and constructor.call_args.kwargs["max_retries"] == 0
+    assert client.responses.create.call_count == 1
+
+
+@pytest.mark.parametrize("fields", [
+    {"id": None}, {"usage": None},
+    {"usage": SimpleNamespace(input_tokens=True, output_tokens=12, total_tokens=13)},
+    {"usage": SimpleNamespace(input_tokens=0, output_tokens=0, total_tokens=0)},
+    {"usage": SimpleNamespace(input_tokens=0, output_tokens=5, total_tokens=5)},
+    {"usage": SimpleNamespace(input_tokens=10, output_tokens=0, total_tokens=10)},
+    {"usage": SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=1500)},
+    {"usage": SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15.0)},
+    {"usage": SimpleNamespace(input_tokens=10, output_tokens=5)},
+])
+def test_missing_receipt_cannot_return_a_report(configured, photo_budget, fields):
+    client = mock_client(**fields)
+    with pytest.raises(slps_ai.AnalysisError) as error:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
+    assert error.value.code == "budget_receipt_missing"
+    state = photo_budget.guard.snapshot(photo_budget.job_id)
+    assert (state.unresolved, state.liability) == (1, 44_000)
+
+
+def test_reject_mismatched_model_retries_and_excessive_reservation(configured, photo_budget, monkeypatch):
+    client = mock_client()
+    monkeypatch.setenv("OPENAI_MODEL", "unexpected")
+    assert not slps_ai.is_analysis_configured(budget=photo_budget)
+    with pytest.raises(slps_ai.AnalysisError) as wrong_model:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client, budget=photo_budget)
+    assert wrong_model.value.code == "budget_configuration_invalid"
+    monkeypatch.setenv("OPENAI_MODEL", photo_budget.model)
+    assert slps_ai.is_analysis_configured(budget=photo_budget)
+    client.max_retries = 1
+    with pytest.raises(slps_ai.AnalysisError) as retries:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client, budget=photo_budget)
+    assert retries.value.code == "budget_configuration_invalid"
+    client.max_retries = 0
+    ticket = slps_ai.PhotoBudget(photo_budget.guard, "over", photo_budget.model, Usage(20_001, 12_000))
+    with pytest.raises(slps_ai.AnalysisError) as ceiling:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client, budget=ticket)
+    assert ceiling.value.code == "budget_ceiling_exceeded"
+    client.responses.create.assert_not_called()
+
+
+def test_actual_overage_blocks_job_and_report(configured, photo_budget):
+    client = mock_client(usage=SimpleNamespace(input_tokens=20_001, output_tokens=1, total_tokens=20_002))
+    for code in ("budget_overage", "budget_job_blocked"):
+        with pytest.raises(slps_ai.AnalysisError) as error:
+            slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client, budget=photo_budget)
+        assert error.value.code == code
+    assert client.responses.create.call_count == 1

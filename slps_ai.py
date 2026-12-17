@@ -4,8 +4,10 @@ import base64
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from ai_budget_guard import AIBudgetGuard, BudgetGuardError, SubrequestPlan, Usage
 from source_registry import read_registry, public_source
 from jsonschema import Draft202012Validator
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, OpenAI, RateLimitError
@@ -14,6 +16,19 @@ ROOT = Path(__file__).resolve().parent
 MASTER_SHA256 = "88a1077d86f78ee1102031739a5a1d1fcfb3750f2aa81639af528b7db8da97b7"
 MASTER_VERSION = "1.8"
 ADAPTER_VERSION = "pilot-0.1"
+MAX_OUTPUT_TOKENS = 12000
+
+@dataclass(frozen=True, repr=False)
+class PhotoBudget:
+    """Trusted server approval for one logical photo job, stable across retries.
+
+    The approved bound and input rate must cover text AND image tokens: the
+    Responses receipt provides one combined input count, not an image split.
+    """
+    guard: AIBudgetGuard
+    job_id: str
+    model: str
+    maximum_usage: Usage
 
 class AnalysisError(Exception):
     def __init__(self, code: str, message: str, status: int = 502):
@@ -93,10 +108,24 @@ def load_sources() -> list[dict]:
     except (OSError, ValueError, TypeError, AttributeError):
         raise AnalysisError("sources_invalid", "Il registro delle fonti richiede una verifica.", 503) from None
 
-def is_analysis_configured() -> bool:
-    if not os.getenv("OPENAI_API_KEY") or not os.getenv("OPENAI_MODEL", "").strip():
+def _require_photo_budget(budget: PhotoBudget | None, model: str) -> PhotoBudget:
+    if not isinstance(budget, PhotoBudget):
+        raise AnalysisError("budget_required", "Il budget per l'analisi non è configurato.", 503)
+    maximum = budget.maximum_usage
+    if (not isinstance(budget.guard, AIBudgetGuard) or budget.model != model
+            or not isinstance(maximum, Usage) or maximum.input_units <= 0
+            or maximum.output_units < MAX_OUTPUT_TOKENS or maximum.image_units or maximum.audio_milliseconds
+            or not budget.guard.rates.input_per_million or not budget.guard.rates.output_per_million
+            or budget.guard.rates.image_per_million or budget.guard.rates.audio_per_minute):
+        raise AnalysisError("budget_configuration_invalid", "Il budget non è valido per questa analisi.", 503)
+    return budget
+
+def is_analysis_configured(*, budget: PhotoBudget | None = None) -> bool:
+    model = os.getenv("OPENAI_MODEL", "").strip()
+    if not os.getenv("OPENAI_API_KEY") or not model:
         return False
     try:
+        _require_photo_budget(budget, model)
         load_master()
         load_sources()
         return True
@@ -130,7 +159,58 @@ def validate_analysis(data: dict, sources: list[dict]) -> dict:
                                    or any(q["critical"] for q in data["questions"]) or not data["findings"])
     return data
 
-def analizza_immagine(image_bytes: bytes, mime_type: str, context: str = "", *, client=None) -> dict:
+def _read_photo_receipt(response):
+    try:
+        counts = response.usage
+        usage = Usage(input_units=counts.input_tokens, output_units=counts.output_tokens)
+        total = counts.total_tokens
+        output_text = getattr(response, "output_text", None)
+        if (not usage.input_units or (not usage.output_units and output_text)
+                or type(total) is not int or total != usage.input_units + usage.output_units):
+            raise ValueError
+        return response.id, usage, output_text
+    except Exception:
+        # SDK properties may raise with provider details. Never expose them.
+        raise BudgetGuardError("budget_receipt_missing", "Ricevuta AI non valida.") from None
+
+def _dispatch_photo(payload: dict, key: str, client, budget: PhotoBudget):
+    if client is not None and getattr(client, "max_retries", None) != 0:
+        raise AnalysisError("budget_configuration_invalid", "Le ripetizioni automatiche devono essere disabilitate.", 503)
+    # Only this digest, never the photo or instructions, reaches the ledger.
+    binding = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    plan = SubrequestPlan("vision", 1, binding, budget.maximum_usage)
+    guard = budget.guard
+    guard.start_job(budget.job_id)
+    reservation = guard.reserve(budget.job_id, plan)
+    try:
+        api = client if client is not None else OpenAI(api_key=key, timeout=90.0, max_retries=0)
+    except Exception:
+        guard.release_before_dispatch(reservation, "cancelled_before_dispatch")
+        raise AnalysisError("provider_unavailable", "Servizio AI non disponibile.", 503) from None
+
+    guard.begin_dispatch(reservation)
+    try:
+        response = api.responses.create(**payload)
+    except Exception as exc:
+        reason = "timeout" if isinstance(exc, (APITimeoutError, TimeoutError)) else "transport_error"
+        guard.mark_uncertain(reservation, reason)
+        raise
+
+    # Even refusals and incomplete or unusable outputs can incur a charge.
+    try:
+        receipt_id, usage, output_text = _read_photo_receipt(response)
+        receipt = guard.settle(reservation, receipt_id, usage)
+    except BudgetGuardError as exc:
+        if exc.code not in {"budget_receipt_missing", "budget_identifier_invalid"}:
+            raise
+        guard.mark_uncertain(reservation, "provider_receipt_missing")
+        raise AnalysisError("budget_receipt_missing", "Consumo AI non confermato. È necessaria una verifica.") from None
+    if receipt.state != "settled":
+        raise AnalysisError("budget_overage", "Il consumo supera la riserva autorizzata.", 503)
+    return response, usage, output_text
+
+def analizza_immagine(image_bytes: bytes, mime_type: str, context: str = "", *,
+                      client=None, budget: PhotoBudget | None = None) -> dict:
     if not isinstance(image_bytes, bytes) or not image_bytes or mime_type not in {"image/jpeg", "image/png", "image/webp"}:
         raise AnalysisError("invalid_image", "Seleziona una fotografia JPEG, PNG o WebP valida.", 400)
     if not isinstance(context, str) or len(context) > 8000:
@@ -140,6 +220,7 @@ def analizza_immagine(image_bytes: bytes, mime_type: str, context: str = "", *, 
         raise AnalysisError("ai_not_configured", "L'analisi AI non è ancora configurata. Non è stata eseguita alcuna analisi.", 503)
     master, digest = load_master()
     sources = load_sources()
+    budget = _require_photo_budget(budget, model)
     image_url = f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
     payload = {
         "model": model,
@@ -149,35 +230,41 @@ def analizza_immagine(image_bytes: bytes, mime_type: str, context: str = "", *, 
             {"type": "input_image", "image_url": image_url, "detail": "high"},
         ]}],
         "text": {"format": {"type": "json_schema", "name": "slps_analysis", "strict": True, "schema": ANALYSIS_SCHEMA}},
-        "max_output_tokens": 12000, "store": False,
+        "max_output_tokens": MAX_OUTPUT_TOKENS, "store": False,
     }
     try:
-        api = client if client is not None else OpenAI(api_key=key, timeout=90.0, max_retries=0)
-        response = api.responses.create(**payload)
+        response, usage, output_text = _dispatch_photo(payload, key, client, budget)
+    except AnalysisError:
+        raise
+    except BudgetGuardError as exc:
+        raise AnalysisError(exc.code, "Budget AI non disponibile o richiesta già registrata.", 503) from None
     except RateLimitError:
         raise AnalysisError("quota_exceeded", "Quota o limite del servizio AI raggiunto. Nessuna ripetizione automatica: verifica la disponibilità prima di riprovare.", 429) from None
     except AuthenticationError:
         raise AnalysisError("provider_auth", "La configurazione di accesso al servizio AI richiede una verifica.", 503) from None
-    except APITimeoutError:
+    except (APITimeoutError, TimeoutError):
         raise AnalysisError("provider_timeout", "Il servizio AI non ha risposto in tempo. L'analisi non è confermata; la richiesta potrebbe essere già stata elaborata dal fornitore.", 504) from None
     except APIConnectionError:
         raise AnalysisError("provider_unavailable", "Il servizio AI non è raggiungibile. Nessuna analisi disponibile.", 503) from None
     except APIStatusError:
         raise AnalysisError("provider_error", "Il servizio AI ha rifiutato la richiesta. Verifica modello e configurazione prima di riprovare.", 502) from None
-    if getattr(response, "status", None) != "completed":
-        raise AnalysisError("incomplete_response", "L'elaborazione AI non è completa. Non viene mostrata una valutazione parziale.")
-    if any(getattr(c, "type", None) == "refusal" for item in getattr(response, "output", []) for c in getattr(item, "content", [])):
-        raise AnalysisError("refused", "Il servizio AI non ha prodotto un'analisi per questa richiesta.", 422)
+    except Exception:
+        raise AnalysisError("provider_error", "Esito dell'analisi non confermato. È necessaria una verifica.") from None
     try:
-        data = json.loads(response.output_text)
-    except (ValueError, TypeError, AttributeError):
+        if getattr(response, "status", None) != "completed":
+            raise AnalysisError("incomplete_response", "L'elaborazione AI non è completa. Non viene mostrata una valutazione parziale.")
+        if any(getattr(c, "type", None) == "refusal" for item in getattr(response, "output", []) for c in getattr(item, "content", [])):
+            raise AnalysisError("refused", "Il servizio AI non ha prodotto un'analisi per questa richiesta.", 422)
+        data = json.loads(output_text)
+    except AnalysisError:
+        raise
+    except Exception:
         raise AnalysisError("invalid_response", "Il servizio AI ha restituito una risposta non utilizzabile.") from None
     data = validate_analysis(data, sources)
-    usage = getattr(response, "usage", None)
     data["meta"] = {
         "method_version": MASTER_VERSION, "method_sha256": digest, "adapter_version": ADAPTER_VERSION, "model": model,
         "created_at": datetime.now(timezone.utc).isoformat(), "image_sha256": hashlib.sha256(image_bytes).hexdigest(),
-        "input_tokens": getattr(usage, "input_tokens", None), "output_tokens": getattr(usage, "output_tokens", None),
+        "input_tokens": usage.input_units, "output_tokens": usage.output_units,
         "reference_mode": "owner_verified_registry" if sources else "not_verified",
     }
     return data
