@@ -1,4 +1,6 @@
 """Private SLPS pilot with opt-in company accounts and protected case history."""
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from contextlib import contextmanager
 from functools import wraps
@@ -19,7 +21,8 @@ import warnings
 from flask import Flask, Request, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
-from slps_ai import AnalysisError, analizza_immagine, is_analysis_configured
+from slps_ai import AnalysisError, PhotoBudget, analizza_immagine, is_analysis_configured
+from ai_budget_guard import AIBudgetGuard, Usage
 from accounts import (AccountConflict, AccountStore, BillingSandboxConflict,
                       ConsultationConflict, billing_catalog, normalize_email)
 from media import MediaError, inspect_video, media_tools_available
@@ -67,6 +70,30 @@ class MemoryUploadRequest(Request):
     """Prevent Werkzeug's default 500 KB spooling from writing photo bytes."""
     def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
         return io.BytesIO()
+
+
+@dataclass(frozen=True, repr=False)
+class SyntheticPhotoBudget:
+    guard: AIBudgetGuard
+    model: str
+    maximum_usage: Usage
+
+    def ticket(self, job_id):
+        return PhotoBudget(self.guard, job_id, self.model, self.maximum_usage, persist_recovery=True)
+
+
+@dataclass(frozen=True, repr=False)
+class SyntheticPhotoProvider:
+    """A test response callback supplied by the offline test harness."""
+    respond: Callable[..., object]
+    max_retries = 0
+
+    @property
+    def responses(self):
+        return self
+
+    def create(self, **payload):
+        return self.respond(**payload)
 
 
 def _migrate_limit_events_v1(db):
@@ -844,6 +871,9 @@ def create_app(test_config=None):
         TRIAL_ANALYSES_TOTAL=int(os.getenv("SLPS_TRIAL_ANALYSES_TOTAL", "1")),
         ANALYSIS_LEASE_SECONDS=180,
         VIDEO_ANALYSIS_SYNTHETIC_ENABLED=False,
+        PHOTO_ANALYSIS_SYNTHETIC_ENABLED=False,
+        PHOTO_ANALYSIS_SYNTHETIC_BUDGET=None,
+        PHOTO_ANALYSIS_SYNTHETIC_PROVIDER=None,
     )
     if test_config:
         app.config.update(test_config)
@@ -1033,6 +1063,32 @@ def create_app(test_config=None):
         if account_mode():
             return "company:" + session.get("tenant_id", "")
         return f'{session.get("tenant_id", "")}:{session.get("owner_id", "")}'
+
+    def synthetic_photo_settings():
+        budget = app.config["PHOTO_ANALYSIS_SYNTHETIC_BUDGET"]
+        provider = app.config["PHOTO_ANALYSIS_SYNTHETIC_PROVIDER"]
+        if (app.testing is True and app.config["DATA_MODE"] == "synthetic"
+                and app.config["PHOTO_ANALYSIS_SYNTHETIC_ENABLED"] is True
+                and type(budget) is SyntheticPhotoBudget
+                and type(provider) is SyntheticPhotoProvider and callable(provider.respond)):
+            return budget, provider
+        return None
+
+    def legacy_photo_ready():
+        # Keep the older route test doubles usable without a keyword argument.
+        # The unpatched readiness function rejects calls without a budget.
+        return (app.testing is True and app.config["DATA_MODE"] == "synthetic"
+                and app.config["PHOTO_ANALYSIS_SYNTHETIC_ENABLED"] is False
+                and app.config["PHOTO_ANALYSIS_SYNTHETIC_BUDGET"] is None
+                and app.config["PHOTO_ANALYSIS_SYNTHETIC_PROVIDER"] is None
+                and is_analysis_configured())
+
+    def photo_ready():
+        settings = synthetic_photo_settings()
+        if settings is None:
+            return legacy_photo_ready()
+        # Readiness is a configuration probe; it never opens a ledger job.
+        return is_analysis_configured(budget=settings[0].ticket("photo-readiness"))
 
     def entitlement():
         current_plan = plan()
@@ -1229,7 +1285,7 @@ def create_app(test_config=None):
 
     @app.get("/api/session")
     def session_info():
-        ready = is_analysis_configured()
+        ready = photo_ready()
         if not auth_configured():
             return jsonify(authenticated=False, csrf=None, configured=False, auth_configured=False,
                            analysis_configured=ready, media=media_capabilities(), auth_mode=app.config["AUTH_MODE"],
@@ -1288,7 +1344,7 @@ def create_app(test_config=None):
             session["tenant_id"] = app.config["PILOT_TENANT_ID"]
             session["owner_id"] = app.config["PILOT_OWNER_ID"]
         session["csrf"] = secrets.token_urlsafe(32)
-        ready = is_analysis_configured()
+        ready = photo_ready()
         return jsonify(**session_payload(True, session["csrf"], ready))
 
     @app.post("/api/accounts/register")
@@ -1838,7 +1894,8 @@ def create_app(test_config=None):
     @app.post("/analizza")
     @protect
     def analizza():
-        if not is_analysis_configured():
+        photo_settings = synthetic_photo_settings()
+        if photo_settings is None and not legacy_photo_ready():
             return error("analysis_configuration_missing", "Il servizio di analisi non è ancora configurato.", 503)
         files = request.files.getlist("file")
         if len(files) != 1 or not files[0].filename:
@@ -1872,12 +1929,12 @@ def create_app(test_config=None):
         request_kind = request.form.get("request_kind", "initial")
         if request_kind not in {"initial", "clarification"}:
             return error("invalid_request_kind", "Tipo di richiesta non valido.", 400)
-        clarification_image_sha256 = None
+        clarification_image_sha256 = source_case_id = None
         if request_kind == "clarification":
-            case_id = request.form.get("case_id", "")
-            if case_id and len(case_id) <= 64:
+            source_case_id = request.form.get("case_id", "")
+            if source_case_id and len(source_case_id) <= 64:
                 clarification_image_sha256 = case_store.image_sha256(
-                    case_id, session["tenant_id"], session["owner_id"]
+                    source_case_id, session["tenant_id"], session["owner_id"]
                 )
             if not clarification_image_sha256:
                 return error(
@@ -1903,6 +1960,19 @@ def create_app(test_config=None):
                 "Per il chiarimento usa la stessa fotografia dell’analisi iniziale. Il file diverso non è stato inviato e non ha consumato la prova.",
                 400,
             )
+        if photo_settings is not None:
+            approved_budget, synthetic_provider = photo_settings
+            # Only an opaque identity is persisted. It is stable for this
+            # owner and analysis input, independent of upload name or session.
+            binding = json.dumps(["photo-job-v1", session["tenant_id"], session["owner_id"],
+                                  request_kind, source_case_id, image_sha256, mime_type, context],
+                                 separators=(",", ":")).encode()
+            secret = app.config["SECRET_KEY"]
+            key = secret.encode() if isinstance(secret, str) else secret
+            job_id = "photo_" + hmac.new(key, binding, hashlib.sha256).hexdigest()
+            photo_budget = approved_budget.ticket(job_id)
+            if not is_analysis_configured(budget=photo_budget):
+                return error("analysis_configuration_missing", "Il servizio di analisi non è ancora configurato.", 503)
         trial_token = None
         trial_kind = None
         trial_completed = False
@@ -1947,9 +2017,13 @@ def create_app(test_config=None):
                 (store.release_clarification if trial_kind == "clarification" else store.release_trial)(principal_scope(), trial_token)
             return error("analysis_rate_limited", "Limite orario raggiunto. Attendi prima di avviare altre analisi.", 429)
         try:
-            if not store.reserve_provider_request(provider_request_limit()):
-                return error("provider_request_cap_reached", "Limite totale delle richieste al motore raggiunto o non valido. Nessuna nuova richiesta è stata inviata.", 503)
-            result = analizza_immagine(image, mime_type, context)
+            if photo_settings is None:
+                if not store.reserve_provider_request(provider_request_limit()):
+                    return error("provider_request_cap_reached", "Limite totale delle richieste al motore raggiunto o non valido. Nessuna nuova richiesta è stata inviata.", 503)
+                result = analizza_immagine(image, mime_type, context)
+            else:
+                result = analizza_immagine(image, mime_type, context, budget=photo_budget, client=synthetic_provider)
+                result["meta"].update(execution_mode="synthetic_provider", real_ai_analysis=False)
             if trial_token:
                 complete = store.complete_clarification if trial_kind == "clarification" else store.complete_trial
                 if not complete(principal_scope(), trial_token):
