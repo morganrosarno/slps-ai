@@ -254,3 +254,35 @@ def test_actual_overage_blocks_job_and_report(configured, photo_budget):
             slps_ai.analizza_immagine(b"photo", "image/jpeg", client=client, budget=photo_budget)
         assert error.value.code == code
     assert client.responses.create.call_count == 1
+
+
+def test_photo_recovery_opt_in_timeout_restart_never_resends(configured, photo_budget):
+    from dataclasses import replace
+    import sqlite3
+    ticket = replace(photo_budget, persist_recovery=True)
+    client = mock_client()
+    client.responses.create.side_effect = TimeoutError("private provider detail")
+    with pytest.raises(slps_ai.AnalysisError) as error:
+        slps_ai.analizza_immagine(b"photo", "image/png", budget=ticket, client=client)
+    assert error.value.code == "provider_timeout"
+    with sqlite3.connect(ticket.guard.path) as connection:
+        sid = connection.execute("SELECT subrequest_id FROM budget_subrequests").fetchone()[0]
+    reopened = AIBudgetGuard(ticket.guard.path, rates=ticket.guard.rates, profile=ticket.guard.profile)
+    recovered = reopened.recover_for_reconciliation(sid)
+    assert reopened.snapshot(ticket.job_id).liability == recovered.reserved_cost
+    with pytest.raises(slps_ai.AnalysisError):
+        slps_ai.analizza_immagine(b"photo", "image/png", budget=replace(ticket, guard=reopened), client=client)
+    assert client.responses.create.call_count == 1
+    assert recovered.capability not in str(error.value)
+    receipt = reopened.reconcile_uncertain(recovered, "operator-verified", Usage(100, 50), verify_receipt=lambda *args: True)
+    assert receipt.state == "settled"
+    assert recovered.capability not in repr(receipt)
+
+
+def test_photo_recovery_flag_requires_bool_before_dispatch(configured, photo_budget):
+    from dataclasses import replace
+    client = mock_client()
+    with pytest.raises(slps_ai.AnalysisError) as error:
+        slps_ai.analizza_immagine(b"photo", "image/png", budget=replace(photo_budget, persist_recovery="true"), client=client)
+    assert error.value.code == "budget_configuration_invalid"
+    client.responses.create.assert_not_called()

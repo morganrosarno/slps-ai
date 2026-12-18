@@ -29,6 +29,7 @@ class PhotoBudget:
     job_id: str
     model: str
     maximum_usage: Usage
+    persist_recovery: bool = False
 
 class AnalysisError(Exception):
     def __init__(self, code: str, message: str, status: int = 502):
@@ -112,7 +113,8 @@ def _require_photo_budget(budget: PhotoBudget | None, model: str) -> PhotoBudget
     if not isinstance(budget, PhotoBudget):
         raise AnalysisError("budget_required", "Il budget per l'analisi non è configurato.", 503)
     maximum = budget.maximum_usage
-    if (not isinstance(budget.guard, AIBudgetGuard) or budget.model != model
+    if (type(budget.persist_recovery) is not bool
+            or not isinstance(budget.guard, AIBudgetGuard) or budget.model != model
             or not isinstance(maximum, Usage) or maximum.input_units <= 0
             or maximum.output_units < MAX_OUTPUT_TOKENS or maximum.image_units or maximum.audio_milliseconds
             or not budget.guard.rates.input_per_million or not budget.guard.rates.output_per_million
@@ -181,7 +183,7 @@ def _dispatch_photo(payload: dict, key: str, client, budget: PhotoBudget):
     plan = SubrequestPlan("vision", 1, binding, budget.maximum_usage)
     guard = budget.guard
     guard.start_job(budget.job_id)
-    reservation = guard.reserve(budget.job_id, plan)
+    reservation = guard.reserve(budget.job_id, plan, persist_recovery=budget.persist_recovery)
     try:
         api = client if client is not None else OpenAI(api_key=key, timeout=90.0, max_retries=0)
     except Exception:

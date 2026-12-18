@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 
 import pytest
 
@@ -492,3 +493,168 @@ def test_database_file_replacement_is_detected_before_next_connection(tmp_path):
     with pytest.raises(BudgetGuardError) as error:
         ledger.snapshot("job-1")
     assert error.value.code == "budget_storage_unavailable"
+
+
+@pytest.mark.parametrize("phase", ["reserved", "dispatched", "uncertain"])
+def test_recovery_after_process_exit_quarantines_without_resend(tmp_path, phase):
+    import subprocess
+    import sys
+    database = tmp_path / "private" / "budget.sqlite3"
+    script = '''
+import os, sys
+from pathlib import Path
+from ai_budget_guard import AIBudgetGuard, RateCard, BudgetProfile, SubrequestPlan, Usage
+ledger=AIBudgetGuard(Path(sys.argv[1]), rates=RateCard(2000000,10000000,2000000,4500,100), profile=BudgetProfile("synthetic-small",50000,4,3,1))
+ledger.start_job("photo-job")
+r=ledger.reserve("photo-job",SubrequestPlan("vision",1,"a"*64,Usage(1000,100,500)),persist_recovery=True)
+if sys.argv[2] != "reserved": ledger.begin_dispatch(r)
+if sys.argv[2] == "uncertain": ledger.mark_uncertain(r,"timeout")
+os._exit(0)
+'''
+    result = subprocess.run([sys.executable, "-c", script, str(database), phase],
+                            cwd=Path(sys.modules[AIBudgetGuard.__module__].__file__).resolve().parent,
+                            capture_output=True)
+    assert result.returncode == 0, result.stderr.decode()
+    ledger = guard(tmp_path)
+    sid = plan().stable_id("photo-job")
+    held = ledger.snapshot("photo-job").liability
+    recovered = ledger.recover_for_reconciliation(sid)
+    assert recovered.capability not in repr(recovered)
+    assert ledger.subrequest_state(sid) == "uncertain"
+    assert ledger.snapshot("photo-job").liability == held == recovered.reserved_cost
+    for action in (lambda: ledger.begin_dispatch(recovered),
+                   lambda: ledger.release_before_dispatch(recovered, "cancelled_before_dispatch"),
+                   lambda: ledger.settle(recovered, "receipt", Usage(input_units=1)),
+                   lambda: ledger.reserve("photo-job", plan(), persist_recovery=True)):
+        with pytest.raises(BudgetGuardError):
+            action()
+    again = guard(tmp_path).recover_for_reconciliation(sid)
+    assert again == recovered
+    assert ledger.snapshot("photo-job").liability == held
+    seen = []
+    def verifier(subrequest_id, receipt_id, usage):
+        seen.append((subrequest_id, receipt_id, usage))
+        assert ledger.snapshot("photo-job").liability == held
+        return True
+    actual = Usage(input_units=1)
+    receipt = ledger.reconcile_uncertain(again, "receipt", actual, verify_receipt=verifier)
+    assert seen == [(sid, "receipt", actual)]
+    assert receipt.state == "settled"
+    assert ledger.snapshot("photo-job").liability == actual.cost(RATES)
+    assert ledger.reconcile_uncertain(again, "receipt", actual, verify_receipt=lambda *args: True) == receipt
+    assert stat.S_IMODE(database.stat().st_mode) == 0o600
+    assert stat.S_IMODE(database.parent.stat().st_mode) == 0o700
+
+
+def test_recovery_requires_opt_in_and_strict_boolean(tmp_path):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    for option in (1, "true", None):
+        with pytest.raises(BudgetGuardError):
+            ledger.reserve("photo-job", plan(), persist_recovery=option)
+    original = ledger.reserve("photo-job", plan())
+    with pytest.raises(BudgetGuardError) as error:
+        guard(tmp_path).recover_for_reconciliation(original.subrequest_id)
+    assert error.value.code == "budget_recovery_unavailable"
+    assert original.capability.encode() not in ledger.path.read_bytes()
+    assert ledger.subrequest_state(original.subrequest_id) == "reserved"
+
+
+def test_recovered_receipt_proof_is_durable_and_failure_is_sanitized(tmp_path):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    original = ledger.reserve("photo-job", plan(), persist_recovery=True)
+    ledger.begin_dispatch(original)
+    recovered = guard(tmp_path).recover_for_reconciliation(original.subrequest_id)
+    def throwing(*args):
+        raise RuntimeError(original.capability)
+    for verifier in (None, lambda *args: False, lambda *args: 1,
+                     lambda sid, rid, usage: rid == "other", throwing):
+        with pytest.raises(BudgetGuardError) as error:
+            # Even the old capability cannot skip durable proof enforcement.
+            guard(tmp_path).reconcile_uncertain(original, "receipt", Usage(input_units=1), verify_receipt=verifier)
+        assert error.value.code == "budget_receipt_unverified"
+        assert original.capability not in str(error.value)
+        assert error.value.__cause__ is None
+        assert ledger.snapshot("photo-job").liability == original.reserved_cost
+        assert ledger.subrequest_state(recovered.subrequest_id) == "uncertain"
+
+
+def test_recovery_outbox_and_reservation_commit_atomically(tmp_path):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute("CREATE TRIGGER reject_recovery BEFORE INSERT ON budget_recovery BEGIN SELECT RAISE(ABORT, 'private'); END")
+    with pytest.raises(BudgetGuardError) as error:
+        ledger.reserve("photo-job", plan(), persist_recovery=True)
+    assert error.value.code == "budget_storage_unavailable"
+    assert ledger.snapshot("photo-job").subrequests == 0
+    with sqlite3.connect(ledger.path) as connection:
+        assert connection.execute("SELECT count(*) FROM budget_recovery").fetchone()[0] == 0
+
+
+def test_recovered_bad_duplicate_receipt_and_overage_remain_fail_closed(tmp_path):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    first = ledger.reserve("photo-job", plan(), persist_recovery=True)
+    second = ledger.reserve("photo-job", plan(ordinal=2, binding="b"), persist_recovery=True)
+    first = ledger.recover_for_reconciliation(first.subrequest_id)
+    second = ledger.recover_for_reconciliation(second.subrequest_id)
+    verify = lambda *args: True
+    with pytest.raises(BudgetGuardError):
+        ledger.reconcile_uncertain(first, "invalid receipt", Usage(), verify_receipt=verify)
+    receipt = ledger.reconcile_uncertain(first, "unique", Usage(input_units=1), verify_receipt=verify)
+    with pytest.raises(BudgetGuardError) as error:
+        ledger.reconcile_uncertain(second, "unique", Usage(input_units=1), verify_receipt=verify)
+    assert error.value.code == "budget_receipt_conflict"
+    assert ledger.subrequest_state(second.subrequest_id) == "uncertain"
+    with pytest.raises(BudgetGuardError):
+        ledger.reconcile_uncertain(first, "unique", Usage(input_units=2), verify_receipt=verify)
+    assert ledger.receipt(first.subrequest_id) == receipt
+    over = ledger.reconcile_uncertain(second, "overage", Usage(input_units=1001), verify_receipt=verify)
+    assert over.state == "overage"
+    assert ledger.snapshot("photo-job").status == "blocked"
+
+
+@pytest.mark.parametrize("phase", ["reserved", "uncertain"])
+def test_selective_outbox_loss_keeps_recovery_proof_required(tmp_path, phase):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    original = ledger.reserve("photo-job", plan(), persist_recovery=True)
+    if phase == "uncertain":
+        ledger.begin_dispatch(original)
+        ledger.mark_uncertain(original, "timeout")
+    ledger.recover_for_reconciliation(original.subrequest_id)
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute("DELETE FROM budget_recovery WHERE subrequest_id=?", (original.subrequest_id,))
+    reopened = guard(tmp_path)
+    with pytest.raises(BudgetGuardError) as error:
+        reopened.reconcile_uncertain(original, "receipt", Usage(input_units=1))
+    assert error.value.code == "budget_receipt_unverified"
+    assert reopened.subrequest_state(original.subrequest_id) == "uncertain"
+    assert reopened.snapshot("photo-job").liability == original.reserved_cost
+    # A surviving private capability and explicit trusted evidence may reconcile.
+    receipt = reopened.reconcile_uncertain(original, "receipt", Usage(input_units=1),
+                                           verify_receipt=lambda *args: True)
+    assert receipt.state == "settled"
+
+
+@pytest.mark.parametrize("overage", [False, True])
+@pytest.mark.parametrize("recover_after_settlement", [False, True])
+def test_recovery_proof_survives_outbox_loss_and_final_receipt_replay(tmp_path, overage, recover_after_settlement):
+    ledger = guard(tmp_path); ledger.start_job("photo-job")
+    original = ledger.reserve("photo-job", plan(), persist_recovery=True)
+    actual = Usage(input_units=1001 if overage else 1)
+    verify = lambda *args: True
+    if recover_after_settlement:
+        ledger.begin_dispatch(original)
+        receipt = ledger.settle(original, "receipt", actual)
+        ledger.recover_for_reconciliation(original.subrequest_id)
+    else:
+        ledger.recover_for_reconciliation(original.subrequest_id)
+        receipt = ledger.reconcile_uncertain(original, "receipt", actual, verify_receipt=verify)
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute("DELETE FROM budget_recovery WHERE subrequest_id=?", (original.subrequest_id,))
+    reopened = guard(tmp_path)
+    before = reopened.snapshot("photo-job")
+    with pytest.raises(BudgetGuardError) as error:
+        reopened.reconcile_uncertain(original, "receipt", actual)
+    assert error.value.code == "budget_receipt_unverified"
+    assert reopened.snapshot("photo-job") == before
+    assert reopened.reconcile_uncertain(original, "receipt", actual, verify_receipt=verify) == receipt
+    assert reopened.snapshot("photo-job") == before

@@ -390,6 +390,11 @@ class AIBudgetGuard:
                     UNIQUE(job_id, kind, ordinal)
                 );
                 CREATE INDEX IF NOT EXISTS budget_subrequests_job ON budget_subrequests(job_id);
+                CREATE TABLE IF NOT EXISTS budget_recovery (
+                    subrequest_id TEXT PRIMARY KEY REFERENCES budget_subrequests(subrequest_id),
+                    capability TEXT NOT NULL,
+                    recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))
+                );
             """)
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT * FROM budget_meta WHERE singleton = 1").fetchone()
@@ -424,7 +429,10 @@ class AIBudgetGuard:
                 _fail("budget_profile_conflict", "Profilo diverso dal lavoro budget esistente.")
             return self._snapshot(connection, job_id)
 
-    def reserve(self, job_id: str, plan: SubrequestPlan) -> Reservation:
+    def reserve(self, job_id: str, plan: SubrequestPlan, *,
+                persist_recovery: bool = False) -> Reservation:
+        if type(persist_recovery) is not bool:
+            _fail("budget_configuration_invalid", "Opzione di recupero non valida.")
         job_id = _identifier(job_id, "job")
         if not isinstance(plan, SubrequestPlan):
             _fail("budget_configuration_invalid", "Piano della sotto-richiesta non valido.")
@@ -460,7 +468,44 @@ class AIBudgetGuard:
                       self._usage_json(plan.maximum_usage), reserved_cost, capability_digest, now, now))
             except sqlite3.IntegrityError:
                 _fail("budget_ordinal_conflict", "Ordinale della sotto-richiesta già utilizzato.")
+            if persist_recovery:
+                connection.execute(
+                    "INSERT INTO budget_recovery(subrequest_id, capability) VALUES(?, ?)",
+                    (subrequest_id, capability),
+                )
         return Reservation(job_id, subrequest_id, plan.kind, plan.ordinal, reserved_cost, capability)
+
+    def recover_for_reconciliation(self, subrequest_id: str) -> Reservation:
+        """Trusted local recovery only; quarantine even pre-dispatch crash gaps.
+
+        No dispatch/release is permitted after recovery. This returns a private
+        capability, never an HTTP value. Missing opt-in records cannot recover.
+        """
+        if (not isinstance(subrequest_id, str) or len(subrequest_id) != 44
+                or not subrequest_id.startswith("srq_")):
+            _fail("budget_identifier_invalid", "Identificativo sotto-richiesta non valido.")
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT s.*, r.capability FROM budget_subrequests s JOIN budget_recovery r "
+                "ON r.subrequest_id=s.subrequest_id WHERE s.subrequest_id=?",
+                (subrequest_id,),
+            ).fetchone()
+            if row is None:
+                _fail("budget_recovery_unavailable", "Recupero della riserva non disponibile.")
+            reservation = Reservation(row["job_id"], row["subrequest_id"], row["kind"],
+                                      row["ordinal"], row["reserved_cost"], row["capability"])
+            self._authorized_row(connection, reservation)
+            if row["state"] not in {"reserved", "dispatched", "uncertain", "settled", "overage"}:
+                _fail("budget_state_conflict", "Stato della sotto-richiesta non recuperabile.")
+            connection.execute("UPDATE budget_recovery SET recovered=1 WHERE subrequest_id=?", (subrequest_id,))
+            if row["state"] in {"reserved", "dispatched", "uncertain", "settled", "overage"}:
+                connection.execute(
+                    "UPDATE budget_subrequests SET state=CASE WHEN state IN ('reserved','dispatched') "
+                    "THEN 'uncertain' ELSE state END, "
+                    "reason_code='operator_reconciliation_required', updated_at=? WHERE subrequest_id=?",
+                    (self._now(), subrequest_id),
+                )
+            return reservation
 
     def begin_dispatch(self, reservation: Reservation) -> None:
         self._transition(reservation, "reserved", "dispatched")
@@ -479,8 +524,10 @@ class AIBudgetGuard:
         return self._settle(reservation, receipt_id, usage, expected_states=("dispatched",))
 
     def reconcile_uncertain(self, reservation: Reservation, receipt_id: str,
-                            usage: Usage) -> ReceiptMetadata:
-        return self._settle(reservation, receipt_id, usage, expected_states=("uncertain",))
+                            usage: Usage, *,
+                            verify_receipt: Callable[[str, str, Usage], bool] | None = None) -> ReceiptMetadata:
+        return self._settle(reservation, receipt_id, usage, expected_states=("uncertain",),
+                            verify_receipt=verify_receipt)
 
     def snapshot(self, job_id: str) -> JobSnapshot:
         job_id = _identifier(job_id, "job")
@@ -509,7 +556,8 @@ class AIBudgetGuard:
             return self._receipt_metadata(row)
 
     def _settle(self, reservation: Reservation, receipt_id: str, usage: Usage, *,
-                expected_states: tuple[str, ...]) -> ReceiptMetadata:
+                expected_states: tuple[str, ...],
+                verify_receipt: Callable[[str, str, Usage], bool] | None = None) -> ReceiptMetadata:
         if not isinstance(usage, Usage):
             _fail("budget_usage_invalid", "Ricevuta di utilizzo non valida.")
         receipt_id = _identifier(receipt_id, "receipt")
@@ -521,6 +569,21 @@ class AIBudgetGuard:
         })
         with self._transaction() as connection:
             row = self._authorized_row(connection, reservation)
+            recovery = connection.execute(
+                "SELECT recovered FROM budget_recovery WHERE subrequest_id=?",
+                (row["subrequest_id"],),
+            ).fetchone()
+            if (row["reason_code"] == "operator_reconciliation_required"
+                    or (recovery is not None and recovery["recovered"])):
+                # Enforced from durable state, including holders of old capabilities.
+                # The callback is trusted local verification, not a provider oracle.
+                try:
+                    verified = (callable(verify_receipt) and
+                                verify_receipt(row["subrequest_id"], receipt_id, usage) is True)
+                except Exception:
+                    verified = False
+                if not verified:
+                    _fail("budget_receipt_unverified", "Ricevuta non verificata per la riconciliazione.")
             # BEGIN IMMEDIATE serializes this ledger-wide claim with settlement.
             # Check before replay too: older ledgers may already contain reuse.
             if connection.execute(
@@ -540,14 +603,14 @@ class AIBudgetGuard:
             now = self._now()
             if not usage.within(maximum) or actual_cost > row["reserved_cost"]:
                 connection.execute(
-                    "UPDATE budget_subrequests SET state='overage', actual_usage_json=?, actual_cost=?, receipt_id_digest=?, receipt_digest=?, reason_code='usage_exceeds_reservation', updated_at=? WHERE subrequest_id=?",
+                    "UPDATE budget_subrequests SET state='overage', actual_usage_json=?, actual_cost=?, receipt_id_digest=?, receipt_digest=?, reason_code=CASE WHEN reason_code='operator_reconciliation_required' THEN reason_code ELSE 'usage_exceeds_reservation' END, updated_at=? WHERE subrequest_id=?",
                     (self._usage_json(usage), actual_cost, receipt_id_digest, receipt_digest,
                      now, reservation.subrequest_id),
                 )
                 connection.execute("UPDATE budget_jobs SET status='blocked' WHERE job_id=?", (reservation.job_id,))
             else:
                 connection.execute(
-                    "UPDATE budget_subrequests SET state='settled', actual_usage_json=?, actual_cost=?, receipt_id_digest=?, receipt_digest=?, reason_code=NULL, updated_at=? WHERE subrequest_id=?",
+                    "UPDATE budget_subrequests SET state='settled', actual_usage_json=?, actual_cost=?, receipt_id_digest=?, receipt_digest=?, reason_code=CASE WHEN reason_code='operator_reconciliation_required' THEN reason_code ELSE NULL END, updated_at=? WHERE subrequest_id=?",
                     (self._usage_json(usage), actual_cost, receipt_id_digest, receipt_digest,
                      now, reservation.subrequest_id),
                 )
