@@ -521,6 +521,13 @@ class AIBudgetGuard:
         })
         with self._transaction() as connection:
             row = self._authorized_row(connection, reservation)
+            # BEGIN IMMEDIATE serializes this ledger-wide claim with settlement.
+            # Check before replay too: older ledgers may already contain reuse.
+            if connection.execute(
+                "SELECT 1 FROM budget_subrequests WHERE receipt_id_digest=? AND subrequest_id<>? LIMIT 1",
+                (receipt_id_digest, row["subrequest_id"]),
+            ).fetchone() is not None:
+                _fail("budget_receipt_conflict", "Ricevuta già associata a un'altra sotto-richiesta.")
             if row["state"] in {"settled", "overage"}:
                 if (secrets.compare_digest(row["receipt_id_digest"], receipt_id_digest)
                         and secrets.compare_digest(row["receipt_digest"], receipt_digest)):

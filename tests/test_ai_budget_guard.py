@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Barrier
 import os
 from pathlib import Path
 import shutil
@@ -105,6 +106,126 @@ def test_identical_receipt_replay_after_restart_returns_persisted_outcome(tmp_pa
         ).fetchone()[0]
     assert replay == first == reopened.receipt(reservation.subrequest_id)
     assert replay_updated == first_updated
+
+
+@pytest.mark.parametrize("same_job", [True, False])
+@pytest.mark.parametrize("uncertain", [True, False])
+@pytest.mark.parametrize("overage", [True, False])
+def test_receipt_cannot_settle_another_subrequest_after_reopen(tmp_path, same_job, uncertain, overage):
+    ledger = guard(tmp_path)
+    ledger.start_job("job-1")
+    ledger.start_job("job-2")
+    first = ledger.reserve("job-1", plan())
+    second = ledger.reserve("job-1" if same_job else "job-2", plan(ordinal=2))
+    ledger.begin_dispatch(first)
+    ledger.begin_dispatch(second)
+    if uncertain:
+        ledger.mark_uncertain(second, "timeout")
+    first_usage = Usage(input_units=1001) if overage else Usage(input_units=1)
+    accepted = ledger.settle(first, "shared-receipt", first_usage)
+    reopened = guard(tmp_path)
+    before = reopened.snapshot(second.job_id)
+    with sqlite3.connect(ledger.path) as connection:
+        rows_before = connection.execute("SELECT * FROM budget_subrequests ORDER BY subrequest_id").fetchall()
+    operation = reopened.reconcile_uncertain if uncertain else reopened.settle
+    with pytest.raises(BudgetGuardError) as error:
+        operation(second, "shared-receipt", Usage(input_units=1))
+    assert error.value.code == "budget_receipt_conflict"
+    assert reopened.snapshot(second.job_id) == before
+    assert reopened.subrequest_state(second.subrequest_id) == ("uncertain" if uncertain else "dispatched")
+    assert reopened.receipt(first.subrequest_id) == accepted
+    with sqlite3.connect(ledger.path) as connection:
+        assert connection.execute("SELECT * FROM budget_subrequests ORDER BY subrequest_id").fetchall() == rows_before
+    # A rejected receipt does not consume the reservation or its capability.
+    result = operation(second, "fresh-receipt", Usage(input_units=1))
+    assert result.state == "settled"
+    assert operation(second, "fresh-receipt", Usage(input_units=1)) == result
+
+
+def test_concurrent_settlements_claim_receipt_once_across_instances(tmp_path):
+    first_ledger = guard(tmp_path)
+    second_ledger = guard(tmp_path)
+    reservations = []
+    for job_id in ("job-1", "job-2"):
+        first_ledger.start_job(job_id)
+        reservation = first_ledger.reserve(job_id, plan())
+        first_ledger.begin_dispatch(reservation)
+        reservations.append(reservation)
+    ready = Barrier(2)
+
+    def settle(item):
+        ledger, reservation = item
+        ready.wait(timeout=5)
+        try:
+            ledger.settle(reservation, "racing-receipt", Usage(input_units=1))
+            return "settled"
+        except BudgetGuardError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(settle, zip((first_ledger, second_ledger), reservations)))
+    assert sorted(results) == ["budget_receipt_conflict", "settled"]
+    for reservation, result in zip(reservations, results):
+        snapshot = first_ledger.snapshot(reservation.job_id)
+        if result == "budget_receipt_conflict":
+            assert snapshot.liability == reservation.reserved_cost
+            assert snapshot.unresolved == 1
+            assert first_ledger.subrequest_state(reservation.subrequest_id) == "dispatched"
+        else:
+            assert snapshot.liability == Usage(input_units=1).cost(RATES)
+            assert snapshot.unresolved == 0
+
+
+@pytest.mark.parametrize("overage", [True, False])
+def test_legacy_duplicate_receipts_reject_identical_replay_without_mutation(tmp_path, overage):
+    ledger = guard(tmp_path)
+    reservations = []
+    usage = Usage(input_units=1001) if overage else Usage(input_units=1)
+    for ordinal in (1, 2):
+        job_id = f"job-{ordinal}"
+        ledger.start_job(job_id)
+        reservation = ledger.reserve(job_id, plan())
+        ledger.begin_dispatch(reservation)
+        ledger.settle(reservation, f"receipt-{ordinal}", usage)
+        reservations.append(reservation)
+    # Simulate a ledger written by the vulnerable version: each receipt digest
+    # remains bound to its own subrequest, but the receipt ID is reused.
+    import ai_budget_guard as budget_module
+    with sqlite3.connect(ledger.path) as connection:
+        for reservation in reservations:
+            connection.execute(
+                "UPDATE budget_subrequests SET receipt_id_digest=?, receipt_digest=? WHERE subrequest_id=?",
+                (budget_module._canonical_digest({"receipt_id": "legacy-receipt"}),
+                 budget_module._canonical_digest({"receipt_id": "legacy-receipt",
+                                                  "subrequest_id": reservation.subrequest_id,
+                                                  "usage": usage.__dict__}),
+                 reservation.subrequest_id),
+            )
+        rows_before = connection.execute("SELECT * FROM budget_subrequests ORDER BY subrequest_id").fetchall()
+    reopened = guard(tmp_path)
+    snapshots = [reopened.snapshot(item.job_id) for item in reservations]
+    for reservation in reservations:
+        with pytest.raises(BudgetGuardError) as error:
+            reopened.settle(reservation, "legacy-receipt", usage)
+        assert error.value.code == "budget_receipt_conflict"
+    assert [reopened.snapshot(item.job_id) for item in reservations] == snapshots
+    with sqlite3.connect(ledger.path) as connection:
+        assert connection.execute("SELECT * FROM budget_subrequests ORDER BY subrequest_id").fetchall() == rows_before
+
+
+def test_duplicate_receipt_check_does_not_bypass_capability_validation(tmp_path):
+    ledger = guard(tmp_path)
+    ledger.start_job("job-1")
+    first = ledger.reserve("job-1", plan())
+    second = ledger.reserve("job-1", plan(ordinal=2))
+    ledger.begin_dispatch(first)
+    ledger.begin_dispatch(second)
+    ledger.settle(first, "claimed-receipt", Usage(input_units=1))
+    before = ledger.snapshot("job-1")
+    with pytest.raises(BudgetGuardError) as error:
+        ledger.settle(replace(second, capability="forged"), "claimed-receipt", Usage(input_units=1))
+    assert error.value.code == "budget_capability_invalid"
+    assert ledger.snapshot("job-1") == before
 
 
 @pytest.mark.parametrize(
