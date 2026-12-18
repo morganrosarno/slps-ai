@@ -25,7 +25,7 @@ import time
 from typing import Callable, Iterator
 
 
-KINDS = frozenset({"vision", "transcription"})
+KINDS = frozenset({"vision", "transcription", "text"})
 UNCERTAIN_REASONS = frozenset({
     "cancellation_after_dispatch",
     "operator_reconciliation_required",
@@ -131,6 +131,7 @@ class BudgetProfile:
     max_subrequests: int
     max_vision: int
     max_transcription: int
+    max_text: int = 0
 
     def __post_init__(self) -> None:
         _identifier(self.name, "profile")
@@ -138,12 +139,19 @@ class BudgetProfile:
         _integer(self.max_subrequests, minimum=1, maximum=10_000)
         _integer(self.max_vision, maximum=self.max_subrequests)
         _integer(self.max_transcription, maximum=self.max_subrequests)
-        if self.max_vision + self.max_transcription < self.max_subrequests:
+        _integer(self.max_text, maximum=self.max_subrequests)
+        if self.max_vision + self.max_transcription + self.max_text < self.max_subrequests:
             _fail("budget_configuration_invalid", "Limiti delle sotto-richieste incoerenti.")
 
     @property
     def fingerprint(self) -> str:
-        return _canonical_digest(asdict(self))
+        return _canonical_digest(self.persisted_values())
+
+    def persisted_values(self) -> dict:
+        values = asdict(self)
+        if self.max_text == 0:
+            del values["max_text"]
+        return values
 
 
 @dataclass(frozen=True)
@@ -160,6 +168,8 @@ class SubrequestPlan:
         _digest(self.binding_digest)
         if not isinstance(self.maximum_usage, Usage):
             _fail("budget_configuration_invalid", "Uso massimo non valido.")
+        if self.kind == "text" and (self.maximum_usage.image_units or self.maximum_usage.audio_milliseconds):
+            _fail("budget_configuration_invalid", "Uso testuale non valido.")
 
     def stable_id(self, job_id: str) -> str:
         _identifier(job_id, "job")
@@ -188,6 +198,13 @@ class JobSnapshot:
     vision: int
     transcription: int
     unresolved: int
+
+
+@dataclass(frozen=True)
+class TextJobSnapshot(JobSnapshot):
+    """Schema 3 counters; legacy snapshot shape remains unchanged."""
+
+    text: int = 0
 
 
 @dataclass(frozen=True)
@@ -320,6 +337,8 @@ class AIBudgetGuard:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA busy_timeout = 5000")
             self._assert_storage_identity()
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='budget_meta'").fetchone():
+                self._schema_version(connection)
             yield connection
             self._assert_storage_identity()
         except BudgetGuardError:
@@ -335,10 +354,10 @@ class AIBudgetGuard:
                     self._storage_unavailable()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, exclusive: bool = False) -> Iterator[sqlite3.Connection]:
         with self._connection() as connection:
             try:
-                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
                 yield connection
                 connection.execute("COMMIT")
             except Exception:
@@ -347,8 +366,8 @@ class AIBudgetGuard:
                 raise
 
     def _initialize(self) -> None:
-        with self._connection() as connection:
-            connection.executescript("""
+        with self._transaction() as connection:
+            schema = """
                 CREATE TABLE IF NOT EXISTS budget_meta (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     schema_version INTEGER NOT NULL,
@@ -395,8 +414,11 @@ class AIBudgetGuard:
                     capability TEXT NOT NULL,
                     recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))
                 );
-            """)
-            connection.execute("BEGIN IMMEDIATE")
+            """
+            self._legacy_schema = schema
+            for statement in schema.split(";"):
+                if statement.strip():
+                    connection.execute(statement)
             row = connection.execute("SELECT * FROM budget_meta WHERE singleton = 1").fetchone()
             expected = (2, self.rates.fingerprint)
             if row is None:
@@ -404,9 +426,121 @@ class AIBudgetGuard:
                     "INSERT INTO budget_meta(singleton, schema_version, rate_fingerprint) VALUES(1, ?, ?)",
                     expected,
                 )
-            elif (row["schema_version"], row["rate_fingerprint"]) != expected:
+            elif row["schema_version"] not in {2, 3} or row["rate_fingerprint"] != self.rates.fingerprint:
                 _fail("budget_configuration_conflict", "Configurazione diversa dal registro budget esistente.")
-            connection.execute("COMMIT")
+
+    def _schema_version(self, connection: sqlite3.Connection) -> int:
+        row = connection.execute("SELECT * FROM budget_meta WHERE singleton=1").fetchone()
+        if row is None or row["schema_version"] not in {2, 3} or row["rate_fingerprint"] != self.rates.fingerprint:
+            _fail("budget_configuration_conflict", "Configurazione diversa dal registro budget esistente.")
+        return row["schema_version"]
+
+    def migrate_text_schema(self, *, workers_quiescent: bool = False) -> None:
+        """Trusted offline maintenance; caller must stop ALL workers first.
+
+        Strict True attests quiescence; it does not detect running workers.
+        SQLite EXCLUSIVE serializes the atomic rebuild. No dispatch is enabled.
+        """
+        if workers_quiescent is not True:
+            _fail("budget_migration_quiescence_required", "Arrestare i worker prima della migrazione.")
+        with self._transaction(exclusive=True) as connection:
+            version = self._schema_version(connection)
+            self._validate_migration(connection)
+            if version == 3:
+                return
+            # Refuse extensions rather than silently discarding their semantics.
+            with sqlite3.connect(":memory:") as reference:
+                for statement in self._legacy_schema.split(";"):
+                    if statement.strip():
+                        reference.execute(statement)
+                def schema_rows(db):
+                    return [(r[0], r[1], " ".join(r[2].split())) for r in db.execute(
+                        "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name"
+                    )]
+                if schema_rows(connection) != schema_rows(reference):
+                    _fail("budget_migration_invalid", "Schema del registro non supportato per la migrazione.")
+                # Build from the canonical reference, never the accepted legacy
+                # spelling: normalized comparison permits harmless whitespace.
+                source_sql = reference.execute(
+                    "SELECT sql FROM sqlite_master WHERE name='budget_subrequests'"
+                ).fetchone()[0]
+            replacement = source_sql.replace("CREATE TABLE budget_subrequests", "CREATE TABLE budget_subrequests_v3", 1)
+            kind_check = "CHECK (kind IN ('vision', 'transcription', 'text'))"
+            replacement = replacement.replace("CHECK (kind IN ('vision', 'transcription'))", kind_check, 1)
+            connection.execute(replacement)
+            connection.execute("INSERT INTO budget_subrequests_v3 SELECT * FROM budget_subrequests")
+            connection.execute("""CREATE TABLE budget_recovery_v3 (
+                subrequest_id TEXT PRIMARY KEY REFERENCES budget_subrequests_v3(subrequest_id),
+                capability TEXT NOT NULL,
+                recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1)))""")
+            connection.execute("INSERT INTO budget_recovery_v3 SELECT * FROM budget_recovery")
+            connection.execute("DROP TABLE budget_recovery")
+            connection.execute("DROP TABLE budget_subrequests")
+            connection.execute("ALTER TABLE budget_subrequests_v3 RENAME TO budget_subrequests")
+            connection.execute("ALTER TABLE budget_recovery_v3 RENAME TO budget_recovery")
+            resulting_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name='budget_subrequests'"
+            ).fetchone()[0]
+            if kind_check not in resulting_sql:
+                _fail("budget_migration_invalid", "CHECK del registro migrato non valido.")
+            connection.execute("CREATE INDEX budget_subrequests_job ON budget_subrequests(job_id)")
+            connection.execute("ALTER TABLE budget_jobs ADD COLUMN max_text INTEGER NOT NULL DEFAULT 0 CHECK (max_text >= 0 AND max_text <= max_subrequests)")
+            connection.execute("UPDATE budget_meta SET schema_version=3 WHERE singleton=1")
+            self._validate_migration(connection)
+
+    def _validate_migration(self, connection: sqlite3.Connection) -> None:
+        """Reject corrupt input before DDL; check copied accounting before commit."""
+        def invalid():
+            _fail("budget_migration_invalid", "Invarianti del registro non valide per la migrazione.")
+        try:
+            if [tuple(r) for r in connection.execute("PRAGMA integrity_check")] != [("ok",)]:
+                invalid()
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                invalid()
+            if connection.execute("SELECT 1 FROM budget_subrequests WHERE receipt_id_digest IS NOT NULL GROUP BY receipt_id_digest HAVING COUNT(*)>1").fetchone():
+                invalid()
+            version = self._schema_version(connection)
+            for job in connection.execute("SELECT * FROM budget_jobs"):
+                values = json.loads(job["profile_json"])
+                profile = BudgetProfile(**values)
+                if (profile.fingerprint != job["profile_fingerprint"]
+                        or any(job[key] != getattr(profile, key) for key in
+                               ("ceiling", "max_subrequests", "max_vision", "max_transcription"))
+                        or (version == 3 and job["max_text"] != profile.max_text)
+                        or (version == 2 and profile.max_text)):
+                    invalid()
+                counts = dict(connection.execute("SELECT kind,COUNT(*) FROM budget_subrequests WHERE job_id=? GROUP BY kind", (job["job_id"],)).fetchall())
+                if sum(counts.values()) > profile.max_subrequests or any(
+                        kind not in KINDS or count > getattr(profile, "max_" + kind)
+                        for kind, count in counts.items()):
+                    invalid()
+                if connection.execute("SELECT 1 FROM budget_subrequests WHERE job_id=? AND state='overage'", (job["job_id"],)).fetchone() and job["status"] != "blocked":
+                    invalid()
+                liability = connection.execute("SELECT COALESCE(SUM(CASE WHEN state IN ('reserved','dispatched','uncertain') THEN reserved_cost WHEN state IN ('settled','overage') THEN actual_cost ELSE 0 END),0) FROM budget_subrequests WHERE job_id=?", (job["job_id"],)).fetchone()[0]
+                if liability > job["ceiling"] and job["status"] != "blocked":
+                    invalid()
+            for row in connection.execute("SELECT * FROM budget_subrequests"):
+                maximum = Usage(**json.loads(row["maximum_usage_json"]))
+                plan = SubrequestPlan(row["kind"], row["ordinal"], row["binding_digest"], maximum)
+                if (plan.stable_id(row["job_id"]) != row["subrequest_id"]
+                        or maximum.cost(self.rates) != row["reserved_cost"]
+                        or row["reserved_cost"] <= 0):
+                    invalid()
+                _digest(row["capability_digest"])
+                if row["actual_usage_json"] is not None:
+                    actual = Usage(**json.loads(row["actual_usage_json"]))
+                    _digest(row["receipt_digest"])
+                    _digest(row["receipt_id_digest"])
+                    over = not actual.within(maximum) or actual.cost(self.rates) > row["reserved_cost"]
+                    if row["actual_cost"] != actual.cost(self.rates) or (row["state"] == "overage") != over:
+                        invalid()
+            for row in connection.execute("SELECT s.*,r.capability,r.recovered FROM budget_recovery r JOIN budget_subrequests s ON s.subrequest_id=r.subrequest_id"):
+                if hashlib.sha256(row["capability"].encode()).hexdigest() != row["capability_digest"]:
+                    invalid()
+                if row["recovered"] and (row["state"] in {"reserved", "dispatched", "released"} or row["reason_code"] != "operator_reconciliation_required"):
+                    invalid()
+        except (TypeError, KeyError, AttributeError, json.JSONDecodeError, BudgetGuardError):
+            invalid()
 
     def start_job(self, job_id: str, *, profile: BudgetProfile | None = None) -> JobSnapshot:
         job_id = _identifier(job_id, "job")
@@ -414,16 +548,21 @@ class AIBudgetGuard:
         if not isinstance(selected, BudgetProfile):
             _fail("budget_configuration_invalid", "Profilo del lavoro non valido.")
         with self._transaction() as connection:
-            connection.execute(
+            version = self._schema_version(connection)
+            if selected.max_text and version != 3:
+                _fail("budget_text_schema_required", "Migrazione esplicita del registro richiesta.")
+            inserted = connection.execute(
                 """INSERT OR IGNORE INTO budget_jobs(
                     job_id, status, profile_fingerprint, profile_json, ceiling,
                     max_subrequests, max_vision, max_transcription, created_at
                 ) VALUES(?, 'open', ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, selected.fingerprint,
-                 json.dumps(asdict(selected), sort_keys=True, separators=(",", ":")),
+                 json.dumps(selected.persisted_values(), sort_keys=True, separators=(",", ":")),
                  selected.ceiling, selected.max_subrequests, selected.max_vision,
                  selected.max_transcription, self._now()),
             )
+            if version == 3 and inserted.rowcount == 1:
+                connection.execute("UPDATE budget_jobs SET max_text=? WHERE job_id=?", (selected.max_text, job_id))
             row = connection.execute("SELECT profile_fingerprint FROM budget_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row["profile_fingerprint"] != selected.fingerprint:
                 _fail("budget_profile_conflict", "Profilo diverso dal lavoro budget esistente.")
@@ -452,8 +591,13 @@ class AIBudgetGuard:
             if connection.execute("SELECT 1 FROM budget_subrequests WHERE subrequest_id = ?", (subrequest_id,)).fetchone():
                 _fail("budget_subrequest_already_recorded", "Sotto-richiesta già registrata; riconciliare prima di ritentare.")
             snapshot = self._snapshot(connection, job_id)
-            kind_count = snapshot.vision if plan.kind == "vision" else snapshot.transcription
-            kind_limit = job["max_vision"] if plan.kind == "vision" else job["max_transcription"]
+            if plan.kind == "text" and self._schema_version(connection) != 3:
+                _fail("budget_text_schema_required", "Migrazione esplicita del registro richiesta.")
+            kind_count = connection.execute(
+                "SELECT COUNT(*) FROM budget_subrequests WHERE job_id=? AND kind=?",
+                (job_id, plan.kind),
+            ).fetchone()[0]
+            kind_limit = job["max_" + plan.kind]
             if snapshot.subrequests >= job["max_subrequests"] or kind_count >= kind_limit:
                 _fail("budget_call_limit_reached", "Limite delle sotto-richieste raggiunto.")
             if snapshot.liability + reserved_cost > job["ceiling"]:
@@ -650,6 +794,7 @@ class AIBudgetGuard:
             _fail("budget_job_missing", "Lavoro budget non inizializzato.")
         row = connection.execute("""
             SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN kind='text' THEN 1 ELSE 0 END) AS text,
                    SUM(CASE WHEN kind='vision' THEN 1 ELSE 0 END) AS vision,
                    SUM(CASE WHEN kind='transcription' THEN 1 ELSE 0 END) AS transcription,
                    SUM(CASE WHEN state IN ('reserved','dispatched','uncertain') THEN reserved_cost
@@ -658,10 +803,12 @@ class AIBudgetGuard:
               FROM budget_subrequests WHERE job_id=?
         """, (job_id,)).fetchone()
         liability = int(row["liability"] or 0)
-        return JobSnapshot(job_id, job["status"], job["ceiling"], liability,
+        snapshot_type = TextJobSnapshot if self._schema_version(connection) == 3 else JobSnapshot
+        extra = {"text": int(row["text"] or 0)} if snapshot_type is TextJobSnapshot else {}
+        return snapshot_type(job_id, job["status"], job["ceiling"], liability,
                            max(0, job["ceiling"] - liability), int(row["total"] or 0),
                            int(row["vision"] or 0), int(row["transcription"] or 0),
-                           int(row["unresolved"] or 0))
+                           int(row["unresolved"] or 0), **extra)
 
     @staticmethod
     def _receipt_metadata(row: sqlite3.Row) -> ReceiptMetadata:

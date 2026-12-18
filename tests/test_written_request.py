@@ -112,10 +112,10 @@ class WrittenRequestTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "fixture_missing")
         self.sdk.assert_not_called()
 
-    def test_current_ledger_rejects_text_without_mutation_or_fallback(self):
+    def test_kind_probe_accepts_text_but_written_dispatch_stays_blocked(self):
         request = self.build()
         compatibility = wr.probe_text_budget_support(request)
-        self.assertEqual(compatibility, wr.TextBudgetCompatibility("text", False, False))
+        self.assertEqual(compatibility, wr.TextBudgetCompatibility("text", True, False))
         with self.assertRaises(slps_ai.AnalysisError) as caught:
             wr.require_text_budget_support(request)
         self.assertEqual(caught.exception.code, "budget_text_unsupported")
