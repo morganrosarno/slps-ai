@@ -701,7 +701,8 @@ class AIBudgetGuard:
 
     def _settle(self, reservation: Reservation, receipt_id: str, usage: Usage, *,
                 expected_states: tuple[str, ...],
-                verify_receipt: Callable[[str, str, Usage], bool] | None = None) -> ReceiptMetadata:
+                verify_receipt: Callable[[str, str, Usage], bool] | None = None,
+                _bind_result=None) -> ReceiptMetadata:
         if not isinstance(usage, Usage):
             _fail("budget_usage_invalid", "Ricevuta di utilizzo non valida.")
         receipt_id = _identifier(receipt_id, "receipt")
@@ -738,6 +739,8 @@ class AIBudgetGuard:
             if row["state"] in {"settled", "overage"}:
                 if (secrets.compare_digest(row["receipt_id_digest"], receipt_id_digest)
                         and secrets.compare_digest(row["receipt_digest"], receipt_digest)):
+                    if _bind_result is not None:
+                        _bind_result(connection, row, True, bool(recovery and recovery["recovered"]))
                     return self._receipt_metadata(row)
                 _fail("budget_receipt_conflict", "Ricevuta diversa per la sotto-richiesta già riconciliata.")
             if row["state"] not in expected_states:
@@ -762,6 +765,8 @@ class AIBudgetGuard:
                 "SELECT * FROM budget_subrequests WHERE subrequest_id=?",
                 (reservation.subrequest_id,),
             ).fetchone()
+            if _bind_result is not None:
+                _bind_result(connection, persisted, False, bool(recovery and recovery["recovered"]))
             return self._receipt_metadata(persisted)
 
     def _transition(self, reservation: Reservation, expected: str, target: str, *, reason_code: str | None = None) -> None:
