@@ -175,6 +175,15 @@ def _read_photo_receipt(response):
         # SDK properties may raise with provider details. Never expose them.
         raise BudgetGuardError("budget_receipt_missing", "Ricevuta AI non valida.") from None
 
+def _require_photo_response_model(response, expected_model: str) -> None:
+    try:
+        model = response.model
+    except Exception:
+        # An unreadable SDK property cannot confirm which model was billed.
+        model = None
+    if type(model) is not str or model != expected_model:
+        raise BudgetGuardError("budget_receipt_missing", "Ricevuta AI non valida.")
+
 def _dispatch_photo(payload: dict, key: str, client, budget: PhotoBudget):
     if client is not None and getattr(client, "max_retries", None) != 0:
         raise AnalysisError("budget_configuration_invalid", "Le ripetizioni automatiche devono essere disabilitate.", 503)
@@ -200,6 +209,7 @@ def _dispatch_photo(payload: dict, key: str, client, budget: PhotoBudget):
 
     # Even refusals and incomplete or unusable outputs can incur a charge.
     try:
+        _require_photo_response_model(response, payload["model"])
         receipt_id, usage, output_text = _read_photo_receipt(response)
         receipt = guard.settle(reservation, receipt_id, usage)
     except BudgetGuardError as exc:

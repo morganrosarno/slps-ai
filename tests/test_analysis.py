@@ -44,7 +44,9 @@ def photo_budget(tmp_path):
 
 
 def mock_client(data=None, **response_args):
-    response = SimpleNamespace(id="resp_example", status="completed", output=[], output_text=json.dumps(data or sample()), usage=SimpleNamespace(input_tokens=100, output_tokens=50, total_tokens=150))
+    response = SimpleNamespace(id="resp_example", model="unit-test-model", status="completed", output=[],
+                               output_text=json.dumps(data or sample()),
+                               usage=SimpleNamespace(input_tokens=100, output_tokens=50, total_tokens=150))
     for key, value in response_args.items():
         setattr(response, key, value)
     client = Mock(max_retries=0)
@@ -66,6 +68,7 @@ def test_actual_photo_and_context_transmitted_with_approved_method(configured, p
     assert "Cronologia da escludere." not in call["instructions"]
     assert call["store"] is False
     assert call["text"]["format"]["strict"] is True
+    assert result["meta"]["model"] == call["model"] == photo_budget.model
     assert result["meta"]["method_version"] == "1.8"
     assert result["meta"]["image_sha256"] == hashlib.sha256(raw).hexdigest()
     assert result["sources"] == []
@@ -209,6 +212,7 @@ def test_timeout_holds_full_reservation_across_reopen(configured, photo_budget, 
 
 @pytest.mark.parametrize("fields", [
     {"id": None}, {"usage": None},
+    {"model": None}, {"model": 123}, {"model": ""}, {"model": "unit-test-model "},
     {"usage": SimpleNamespace(input_tokens=True, output_tokens=12, total_tokens=13)},
     {"usage": SimpleNamespace(input_tokens=0, output_tokens=0, total_tokens=0)},
     {"usage": SimpleNamespace(input_tokens=0, output_tokens=5, total_tokens=5)},
@@ -223,6 +227,39 @@ def test_missing_receipt_cannot_return_a_report(configured, photo_budget, fields
         slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
     assert error.value.code == "budget_receipt_missing"
     state = photo_budget.guard.snapshot(photo_budget.job_id)
+    assert (state.unresolved, state.liability) == (1, 44_000)
+
+
+@pytest.mark.parametrize("case", ["different", "missing", "unreadable"])
+def test_unconfirmed_photo_model_holds_reservation_across_reopen(configured, photo_budget, case):
+    from dataclasses import replace
+    import sqlite3
+
+    client = mock_client(model="unit-test-model-tag")
+    response = client.responses.create.return_value
+    if case == "missing":
+        del response.model
+    elif case == "unreadable":
+        class UnreadableModel(SimpleNamespace):
+            @property
+            def model(self):
+                raise RuntimeError("private provider detail")
+        client.responses.create.return_value = UnreadableModel(**vars(response))
+
+    with pytest.raises(slps_ai.AnalysisError) as error:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=photo_budget, client=client)
+    assert error.value.code == "budget_receipt_missing"
+    assert "private provider detail" not in str(error.value)
+    guard = photo_budget.guard
+    reopened = AIBudgetGuard(guard.path, rates=guard.rates, profile=guard.profile)
+    with pytest.raises(slps_ai.AnalysisError) as retry:
+        slps_ai.analizza_immagine(b"photo", "image/jpeg", budget=replace(photo_budget, guard=reopened), client=client)
+    assert retry.value.code == "budget_subrequest_already_recorded"
+    client.responses.create.assert_called_once()
+    with sqlite3.connect(guard.path) as connection:
+        sid = connection.execute("SELECT subrequest_id FROM budget_subrequests").fetchone()[0]
+    assert reopened.subrequest_state(sid) == "uncertain"
+    state = reopened.snapshot(photo_budget.job_id)
     assert (state.unresolved, state.liability) == (1, 44_000)
 
 
